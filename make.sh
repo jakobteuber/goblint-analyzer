@@ -4,6 +4,13 @@ set -o pipefail # or all $? in pipe instead of returning exit code of the last c
 
 TARGET=src/goblint
 
+OCAML5_SWITCH=${OCAML5_SWITCH:-goblint-ocaml5}
+OCAML5_BUILD_DIR=_build_ocaml5
+
+dune_ocaml5() {
+  opam exec --switch=$OCAML5_SWITCH -- dune "$@" --build-dir $OCAML5_BUILD_DIR
+}
+
 opam_setup() {
   set -x
   opam init -y -a --bare $SANDBOXING # sandboxing is disabled in travis and docker
@@ -28,6 +35,20 @@ rule() {
       dune build $TARGET.exe &&
       rm -f goblint &&
       cp _build/default/$TARGET.exe goblint
+    # OCaml 5 build with domainslib, so that the td_parallel_* and td_worklist_parallel_* solvers really run in parallel.
+    # Without domainslib (e.g. on the OCaml 4.14 switch of nat), the thread pool is mocked sequentially.
+    # Uses the global switch $OCAML5_SWITCH (see setup_ocaml5) and its own build directory, so that it does not
+    # disturb the OCaml 4.14 build in _build/default. Like nat, it replaces ./goblint; run nat to get the 4.14 build back.
+    ;; ocaml5)
+      dune_ocaml5 build $TARGET.exe &&
+      rm -f goblint &&
+      cp $OCAML5_BUILD_DIR/default/$TARGET.exe goblint
+    ;; setup_ocaml5)
+      # As in the artifact of Kocal et al. (TACAS '26): OCaml 5.3.0 with flambda, domainslib 0.5.2.
+      # Not --locked: goblint.opam.locked pins OCaml 4.14.2.
+      opam switch create $OCAML5_SWITCH --no-install --packages=ocaml-variants.5.3.0+options,ocaml-option-flambda -y
+      opam install --switch=$OCAML5_SWITCH -y . --deps-only
+      opam install --switch=$OCAML5_SWITCH -y domainslib.0.5.2
     ;; coverage)
       eval $(opam config env)
       dune build --instrument-with bisect_ppx $TARGET.exe &&

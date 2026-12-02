@@ -7,6 +7,7 @@ config.status
 a.out
 obj
 goblint
+goblint-ocaml5
 goblint.byte
 goblint.json
 goblint.domaintest
@@ -16,6 +17,7 @@ tests/bench.txt
 .DS_Store
 .tm_properties
 _build
+_build_ocaml5
 *.native
 *.byte
 doc
