@@ -365,48 +365,55 @@ def file_label(solver):
 
 def panel_grid(n, ncols, width, height):
     """Figure with n panels in ncols columns, shared axes; the unused cells are hidden.
-    Returns the figure and the visible axes; each visible panel at the bottom of its column shows its x tick labels."""
+    Returns the figure, the visible axes and those at the bottom of their column (for the footnote).
+    Every visible panel shows its tick labels, so that each can be read on its own."""
     nrows = math.ceil(n / ncols)
     fig, axes = plt.subplots(nrows, ncols, figsize=(width * ncols, height * nrows), sharex=True, sharey=True, squeeze=False)
     for ax in axes.flat[n:]:
         ax.set_visible(False)
     visible = list(axes.flat[:n])
     bottom = [ax for i, ax in enumerate(visible) if i + ncols >= n]
-    for ax in bottom:
-        ax.tick_params(labelbottom=True)
+    for ax in visible:
+        ax.tick_params(labelbottom=True, labelleft=True)
     return fig, visible, bottom
 
 
 def plot_ratio_cdf(ratios, grid, band, base_label, metric_label, label, note, out, filename, formats):
     """One panel per heuristic (see PANELS): the distribution of its per-test ratios to the baseline, in both directions,
     in front of the band of the random orders. ratios: per solver, the ratio per test."""
-    fig, axes, bottom = panel_grid(len(grid), 2, 4.6, 2.7)
+    # Each panel is 4.6 inches wide plus its legend to the right (about 2.6 inches for the longest label).
+    fig, axes, bottom = panel_grid(len(grid), 2, 7.2, 2.7)
     values = [r for s, r in ratios.items()]
     lo = min(r.min() for r in values)
     hi = max(r.max() for r in values)
-    q = np.linspace(0, 1, 401)
     for ax, (title, members) in zip(axes, grid):
         if band:
             best, worst, band_label = band
-            ax.fill_betweenx(q, np.quantile(best, q), np.quantile(worst, q), color=RANDOM_BAND, linewidth=0, zorder=1,
-                             label=band_label)
+            # Between the empirical distribution functions of the best and of the worst run, step functions like the
+            # solvers' curves: the k-th smallest ratio covers the fractions (k-1)/n to k/n.
+            n = len(best)
+            y = np.repeat(np.arange(n + 1) / n, 2)[1:-1]
+            ax.fill_betweenx(y, np.repeat(np.sort(np.asarray(best)), 2), np.repeat(np.sort(np.asarray(worst)), 2),
+                             color=RANDOM_BAND, linewidth=0, zorder=1, label=band_label)
         for i, s in enumerate(members):
             if s is None:
                 continue
             r = np.sort(ratios[s].to_numpy())
             y = np.arange(1, len(r) + 1) / len(r)
             gm = math.exp(np.log(r).mean())
+            # Starts at 0, so that the rise at the smallest ratio is drawn (like the band).
+            r, y = np.concatenate([r[:1], r]), np.concatenate([[0], y])
             ax.step(r, y, where="post", color=role_color(i), linestyle=solver_style(s)["linestyle"], linewidth=1.6, zorder=3,
                     label=f"{label(s)} ({gm:.3f})")
         ax.axvline(1, color=INK_MUTED, linewidth=1, zorder=2)
         ax.set_title(title, fontsize=10)
-        ax.legend(loc="lower right", fontsize=7.5, handlelength=2.2)  # right of 1 at the bottom: no curves there
+        # Outside the panel, so that it never covers a curve.
+        ax.legend(loc="center left", bbox_to_anchor=(1.02, 0.5), fontsize=7.5, handlelength=2.2, borderaxespad=0)
     axes[0].set_xlim(lo / 1.05, hi * 1.05)
     axes[0].set_ylim(0, 1)
     log2_ratio_axis(axes[0])
-    for ax in bottom:
+    for ax in axes:
         ax.set_xlabel(f"{metric_label} relative to {base_label}\nper test (log scale)")
-    for ax in axes[::2]:
         ax.set_ylabel("fraction of tests")
     fig.suptitle(f"Work of the work-list heuristics relative to {base_label}", x=0.01, ha="left", fontweight="bold", color=INK,
                  fontsize=11)
@@ -435,7 +442,7 @@ def plot_per_group(gm, sizes, grid, band_label, base_label, metric_label, label,
         ax.set_title(title, fontsize=10, pad=6 + 12 * math.ceil((len(shown) + bool(band_label)) / 2))
         legend_above(ax, 2, fontsize=7.5)
     log2_ratio_axis(axes[0])
-    for ax in bottom:
+    for ax in axes:
         ax.set_xlabel(f"geometric mean of {metric_label}\nrelative to {base_label} (log scale)")
     fig.suptitle(f"Work relative to {base_label}, per test group", x=0.01, ha="left", fontweight="bold", color=INK, fontsize=11)
     fig.tight_layout()
@@ -494,17 +501,13 @@ def plot_work_per_test(ok, base, others, label, metric_label, runs, n_tests, csv
             ax.set_xscale("log")
             ax.set_yscale("log")
             ax.set_title(label(s), fontsize=9.5)
-    # x tick labels and label for every panel at the bottom of its column, y label in the first visible panel of a row.
-    for c in range(ncols):
-        col = [axes[r][c] for r in range(nrows) if rows[r][c] is not None]
-        if col:
-            col[-1].tick_params(labelbottom=True)
-            col[-1].set_xlabel(base_label)
+    # Tick labels and axis labels on every panel, so that each can be read on its own.
     for r in range(nrows):
-        first = next((axes[r][c] for c in range(ncols) if rows[r][c] is not None), None)
-        if first:
-            first.tick_params(labelleft=True)
-            first.set_ylabel("solver")
+        for c in range(ncols):
+            if rows[r][c] is not None:
+                axes[r][c].tick_params(labelbottom=True, labelleft=True)
+                axes[r][c].set_xlabel(base_label)
+                axes[r][c].set_ylabel(label(rows[r][c][0]))
     fig.suptitle(f"{metric_label.capitalize()} per test, against {base_label}", x=0.01, ha="left", fontweight="bold", color=INK, fontsize=11)
     fig.tight_layout()
     bottom = next(axes[r][c] for r in reversed(range(nrows)) for c in range(ncols) if rows[r][c] is not None)
@@ -669,7 +672,8 @@ def plot_timing(csv, out, formats):
         ax.set_xticks(range(len(slots)), ticks, rotation=35, ha="right", rotation_mode="anchor")
         ax.grid(axis="x", visible=False)
         ax.set_title(inp if len(inp) <= 40 else inp[:38] + "…", fontsize=9)
-    axes[0][0].set_ylabel("wall time of solve (s)")
+    for ax in axes[0]:
+        ax.set_ylabel("wall time of solve (s)")
     fig.suptitle("Solve time per run", x=0.01, ha="left", fontweight="bold", color=INK, fontsize=11)
     fig.tight_layout()
     runs = df.groupby(["input", "solver"]).size().max()

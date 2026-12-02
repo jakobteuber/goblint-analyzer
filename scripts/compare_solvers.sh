@@ -5,8 +5,9 @@
 # So the number of analyses grows linearly with the number of solvers; only the comparisons, which are cheap, grow quadratically.
 # All solvers run with warnings, so the race and deadlock globals are compared like all others
 # (with comparesolver, the second solver ran without warnings, so they had to be excluded).
-# Saving the results of separate runs and comparing them (save_run, compare_runs) does not work for SV-COMP:
-# its configuration enables the octagon domain, whose (Apron) values cannot be marshalled.
+# scripts/solver_runs.sh does the same with one process per test and solver, saving the results and comparing them afterwards
+# (save_run, compare_runs), which needs less memory and also measures the work; but it does not work with the svcomp*
+# configurations: their autotuner can enable the octagon domain, whose (Apron) values cannot be marshalled.
 # If one solver fails on a test (error, timeout), no pair of that test is compared.
 #
 # Usage: ./scripts/compare_solvers.sh [group | task-directory | c-directory | file ...]
@@ -31,7 +32,8 @@
 #   OUT      output directory (default: tests/suite_result/compare_solvers)
 #   gobopt   extra Goblint options, appended after the test's PARAM
 #   GOBLINT  Goblint binary (default: ./goblint)
-#   SVCOMP_CONF      configuration for SV-COMP tasks (default: conf/svcomp23.json)
+#   SVCOMP_CONF      configuration for SV-COMP tasks (default: conf/multiple-gears.json, the configuration of Kocal et al., see scripts/setup_concrat.sh;
+#                    conf/svcomp23.json was the default before)
 #   SVCOMP_PROPERTY  property file for SV-COMP tasks, relative to the task directory (default: ../properties/no-data-race.prp)
 #
 # Output:
@@ -58,12 +60,6 @@ mkdir -p "$OUT/logs" "$OUT/rows" "$OUT/goblint-dirs"
 discover_tests "$@"
 
 n=${#SOLVERS[@]}
-# Whether Goblint's comparesolvers compares the two solvers (given as in SOLVERS):
-# not if both are labelled runs of the same solver, as in control.ml.
-compared() {
-  ! [[ $1 == *#* && $2 == *#* && ${1%%#*} == "${2%%#*}" ]]
-}
-
 n_pairs=0
 for ((a = 0; a < n; a++)); do
   for ((b = a + 1; b < n; b++)); do
@@ -92,11 +88,7 @@ run_test() {
   code=$?
   rm -rf "$OUT/goblint-dirs/$group-$test"
 
-  # 14 numbers per compared pair (globals, locals, locals_ctx), in the order of the pairs below.
-  mapfile -t rows < <(perl -ne '
-    @n = () if /Comparing GlobConstrSys precision of/;
-    if (/^\[Info\] (globals|locals|locals_ctx):/) { push @n, /= (\d+)/g; print join(",", @n), "\n" if @n == 14 }
-  ' "$log")
+  mapfile -t rows < <(compare_counts "$log")
   local pairs=0
   for ((i = 0; i < ${#solvers[@]}; i++)); do
     for ((j = i + 1; j < ${#solvers[@]}; j++)); do
@@ -122,7 +114,7 @@ run_test() {
     done
   done > "$OUT/rows/$group-$test.csv"
 }
-export -f run_test compared
+export -f run_test
 export OUT TIMEOUT GOBLINT SVCOMP_CONF SVCOMP_PROPERTY
 export SOLVER_LIST="${SOLVERS[*]}"
 export gobopt="${gobopt:-}" DIFF="${DIFF:-}"
@@ -132,45 +124,9 @@ printf "%s\n" "${TESTS[@]}" | xargs -P "$JOBS" -I {} bash -c 'run_test "$@"' _ {
 rmdir "$OUT/goblint-dirs" 2>/dev/null
 
 {
-  echo "test,left,right,status,globals_equal,globals_left,globals_right,globals_incomparable,locals_equal,locals_left,locals_right,locals_incomparable,ctx_equal,ctx_left,ctx_right,ctx_incomparable,ctx_missing_in_right,ctx_missing_in_left"
+  echo "$COMPARE_HEADER"
   find "$OUT/rows" -name "*.csv" -exec cat {} + | sort
 } > "$OUT/compare.csv"
 rm -rf "$OUT/rows"
 
-# Summary per pair: a test counts as "left more precise" if left is more precise for at least one unknown, etc.
-awk -F, -v solvers="$SOLVER_LIST" 'NR > 1 {
-  pair = $2 " vs " $3
-  total[pair]++
-  if ($4 != "ok") { failed[pair]++; failed_list[pair] = failed_list[pair] "\n    " $1 " (" $4 ")"; next }
-  l = $6 + $10 + $14
-  r = $7 + $11 + $15
-  inc = $8 + $12 + $16
-  miss = $17 + $18
-  if (l + r + inc + miss == 0) { same[pair]++; next }
-  if (l > 0) left[pair]++
-  if (r > 0) right[pair]++
-  if (inc > 0) incomparable[pair]++
-  if (miss > 0) missing[pair]++
-  diff_list[pair] = diff_list[pair] sprintf("\n    %-60s globals %s/%s/%s locals %s/%s/%s ctx %s/%s/%s missing %s/%s", $1, $6, $7, $8, $10, $11, $12, $14, $15, $16, $17, $18)
-}
-END {
-  n = split(solvers, S, " ")
-  printf "%-70s %6s %6s %9s %6s %6s %6s %6s\n", "pair (left vs right)", "tests", "failed", "identical", "left", "right", "incomp", "missing"
-  for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) {
-    pair = S[i] " vs " S[j]
-    if (!(pair in total)) continue  # not compared (repeated runs of one solver)
-    order[++m] = pair
-    printf "%-70s %6d %6d %9d %6d %6d %6d %6d\n", pair, total[pair], failed[pair], same[pair], left[pair], right[pair], incomparable[pair], missing[pair]
-  }
-  print ""
-  print "left/right: tests where that solver is more precise for at least one unknown; incomp: incomparable for at least one;"
-  print "missing: contexts missing in one of the results."
-  for (k = 1; k <= m; k++) {
-    pair = order[k]
-    if (diff_list[pair] == "" && failed_list[pair] == "") continue
-    print ""
-    print pair ":"
-    if (diff_list[pair] != "") print "  differing tests (left/right/incomparable per category; missing in right/left):" diff_list[pair]
-    if (failed_list[pair] != "") print "  failed tests:" failed_list[pair]
-  }
-}' "$OUT/compare.csv" | tee "$OUT/summary.txt"
+compare_summary

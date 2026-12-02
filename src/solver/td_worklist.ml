@@ -419,6 +419,37 @@ module Base (WL: WorkListHeuristic) : DemandEqSolver =
       in
       let work = Work.create { destabilizations } in
 
+      (* Work-list statistics, logged at the end (see scripts/solver_lib.sh, work_fields).
+         Cheap: a hash table operation per add and choose.
+         A root is waiting from when it is added until it is chosen; a root added again while it is waiting counts
+         once (some work lists keep the duplicate, which is then chosen again and skipped if it is stable). *)
+      let waiting : unit HM.t = HM.create 10 in
+      let roots_seen : unit HM.t = HM.create 10 in
+      let tasks_added = ref 0 in
+      let tasks_chosen = ref 0 in
+      let max_waiting = ref 0 in
+      (* Choices among at least two waiting roots: where the heuristic decides something *)
+      let decisions = ref 0 in
+      let waiting_sum = ref 0 in
+      (* Sum of log2 of the number of waiting roots over all choices: an upper bound on how many bits it takes to
+         write down the sequence of choices, i.e. log2 of the number of orders that the work list could have taken
+         (if each choice had led to the same later work list). *)
+      let order_bits = ref 0. in
+      let track_add y =
+        incr tasks_added;
+        HM.replace roots_seen y ();
+        HM.replace waiting y ();
+        max_waiting := max !max_waiting (HM.length waiting)
+      in
+      let track_choose y =
+        let n = max 1 (HM.length waiting) in
+        incr tasks_chosen;
+        if n >= 2 then incr decisions;
+        waiting_sum := !waiting_sum + n;
+        order_bits := !order_bits +. log (float_of_int n) /. log 2.;
+        HM.remove waiting y
+      in
+
       print_solver_stats := (fun () ->
           Logs.debug "|data|=%d" (HM.length data);
         );
@@ -483,6 +514,7 @@ module Base (WL: WorkListHeuristic) : DemandEqSolver =
           last_cost = if Work.needs.need_cost then HM.find_default costs y 0 else 0;
           last_run = if Work.needs.need_last_run then HM.find_default last_runs y 0 else 0;
         } in
+        track_add y;
         Work.add work y info
       in
 
@@ -745,7 +777,7 @@ module Base (WL: WorkListHeuristic) : DemandEqSolver =
               let rec run_all () =
                 match Work.choose work with
                 | None -> ()
-                | Some y -> run_task y; run_all ()
+                | Some y -> track_choose y; run_task y; run_all ()
               in
               run_all ()
             ) unstable_vs;
@@ -761,6 +793,9 @@ module Base (WL: WorkListHeuristic) : DemandEqSolver =
       stop_event ();
       Logs.info "solver work: eval = %d, iterate = %d, rhs = %d"
         !eval_calls !iterate_calls !rhs_evals;
+      Logs.info "solver work list: added = %d, chosen = %d, run = %d, roots = %d, max waiting = %d, decisions = %d, mean waiting = %.3f, order bits = %.1f"
+        !tasks_added !tasks_chosen !tasks_run (HM.length roots_seen) !max_waiting !decisions
+        (if !tasks_chosen = 0 then 0. else float_of_int !waiting_sum /. float_of_int !tasks_chosen) !order_bits;
       if Logs.Level.should_log Debug then (
         Logs.debug "Data after iterate completed";
         Logs.debug "|data|=%d" (HM.length data);

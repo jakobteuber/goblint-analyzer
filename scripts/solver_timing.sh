@@ -24,7 +24,8 @@
 #   OUT      output directory (default: tests/suite_result/solver_timing)
 #   gobopt   extra Goblint options
 #   GOBLINT  Goblint binary (default: ./goblint)
-#   SVCOMP_CONF      configuration for SV-COMP tasks (default: conf/svcomp23.json)
+#   SVCOMP_CONF      configuration for SV-COMP tasks (default: conf/multiple-gears.json, the configuration of Kocal et al., see scripts/setup_concrat.sh;
+#                    conf/svcomp23.json was the default before)
 #   SVCOMP_PROPERTY  property file for SV-COMP tasks, relative to the task directory (default: ../properties/no-data-race.prp)
 #
 # Output:

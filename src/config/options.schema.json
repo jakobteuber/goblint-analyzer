@@ -141,7 +141,7 @@
     "compare_runs": {
       "title": "compare_runs",
       "description":
-        "Load these saved runs and compare the results. Note that currently only two runs can be compared!",
+        "Load these saved runs and compare the results: every pair once, in the order given, except pairs of repeated runs of one solver (directories named solver#label, e.g. td_worklist_random#1 and td_worklist_random#2). Only two results are loaded at a time.",
       "type": "array",
       "items": { "type": "string" },
       "default": []
@@ -2290,6 +2290,12 @@
           "title": "dbg.compare_runs",
           "type": "object",
           "properties": {
+            "first": {
+              "title": "dbg.compare_runs.first",
+              "description": "Compare only the first of the runs in compare_runs with each of the others, instead of all pairs (e.g. to split the comparisons of many runs into parallel processes).",
+              "type": "boolean",
+              "default": false
+            },
             "globsys": {
               "title": "dbg.compare_runs.globsys",
               "description": "Compare GlobConstrSys in compare_runs",

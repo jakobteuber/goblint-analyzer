@@ -506,48 +506,69 @@ struct
       let compare_runs = get_string_list "compare_runs" in
       let gobview = get_bool "gobview" in
       let save_run_str = let o = get_string "save_run" in if o = "" then (if gobview then "run" else "") else o in
+      (* Repeated runs of one solver (name#label, e.g. the random orders td_worklist_random#1, #2, ...)
+         are not compared with each other, only with the other solvers (comparesolvers, and compare_runs by directory name). *)
+      let repeated_runs n1 n2 =
+        match String.split_on_char '#' n1, String.split_on_char '#' n2 with
+        | s1 :: _ :: _, s2 :: _ :: _ -> s1 = s2
+        | _ -> false
+      in
 
       let lh, gh = if load_run <> "" then (
           let module S2' = (GlobSolverFromEqSolver (Goblint_solver.Generic.LoadRunIncrSolver (PostSolverArg))) (EQSys) (LHT) (GHT) in
           let (r2, _) = S2'.solve entrystates entrystates_global startvars' None in (* TODO: has incremental data? *)
           r2
         ) else if compare_runs <> [] then (
-          match compare_runs with
-          | d1::d2::[] -> (* the directories of the runs *)
-            if d1 = d2 then Logs.warn "Beware that you are comparing a run with itself! There should be no differences.";
-            (* instead of rewriting Compare for EqConstrSys, just transform unmarshaled EqConstrSys solutions to GlobConstrSys solutions *)
-            let module Splitter = GlobConstrSolFromEqConstrSol (EQSys: DemandGlobConstrSys) (LHT) (GHT) in
-            let module S2 = Splitter.S2 in
-            let module VH = Splitter.VH in
-            let (r1, r1'), (r2, r2') = Tuple2.mapn (fun d ->
-                let vh = Serialize.unmarshal Fpath.(v d / solver_file) in
+          (* The directories of the runs: every pair is compared once, left before right in the order given,
+             except pairs of repeated runs of one solver (see repeated_runs), as with comparesolvers;
+             with dbg.compare_runs.first, only the first run with each of the others.
+             Only two results are in memory at a time: the left one, and the right ones loaded one after another. *)
+          let dirs = Array.of_list compare_runs in
+          if Array.length dirs < 2 then failwith "compare_runs needs at least two runs!";
+          (* instead of rewriting Compare for EqConstrSys, just transform unmarshaled EqConstrSys solutions to GlobConstrSys solutions *)
+          let module Splitter = GlobConstrSolFromEqConstrSol (EQSys: DemandGlobConstrSys) (LHT) (GHT) in
+          let module S2 = Splitter.S2 in
+          let module VH = Splitter.VH in
+          let load d =
+            let vh = Serialize.unmarshal Fpath.(v d / solver_file) in
 
+            (* Relifting is only needed to restore hash-consing; without it, it copies every value and loses the sharing between them. *)
+            let vh' = if get_bool "ana.opt.hashcons" then (
                 let vh' = VH.create (VH.length vh) in
                 VH.iter (fun k v ->
                     VH.replace vh' (S2.Var.relift k) (S2.Dom.relift v)
                   ) vh;
-
-                (Splitter.split_solution vh', vh')
-              ) (d1, d2)
+                vh'
+              ) else vh
             in
 
+            (Splitter.split_solution vh', vh')
+          in
+          let module CompareEqSys = CompareConstraints.CompareEqSys (EqConstrSysFromDemandConstrSys (S2) ) (VH) in
+          let module CompareGlobal = CompareConstraints.CompareGlobal (EQSys.GVar) (EQSys.G) (GHT) in
+          let module CompareNode = CompareConstraints.CompareNode (Spec.C) (EQSys.D) (LHT) in
+          let compare (d1, (r1, r1')) (d2, (r2, r2')) =
+            if d1 = d2 then Logs.warn "Beware that you are comparing a run with itself! There should be no differences.";
             if get_bool "dbg.compare_runs.globsys" then
               CompareGlobSys.compare (d1, d2) r1 r2;
-
-            let module CompareEqSys = CompareConstraints.CompareEqSys (EqConstrSysFromDemandConstrSys (S2) ) (VH) in
             if get_bool "dbg.compare_runs.eqsys" then
               CompareEqSys.compare (d1, d2) r1' r2';
-
-            let module CompareGlobal = CompareConstraints.CompareGlobal (EQSys.GVar) (EQSys.G) (GHT) in
             if get_bool "dbg.compare_runs.global" then
               CompareGlobal.compare (d1, d2) (snd r1) (snd r2);
-
-            let module CompareNode = CompareConstraints.CompareNode (Spec.C) (EQSys.D) (LHT) in
             if get_bool "dbg.compare_runs.node" then
-              CompareNode.compare (d1, d2) (fst r1) (fst r2);
-
-            r1 (* return the result of the first run for further options -- maybe better to exit early since compare_runs is its own mode. Only excluded verify below since it's on by default. *)
-          | _ -> failwith "Currently only two runs can be compared!";
+              CompareNode.compare (d1, d2) (fst r1) (fst r2)
+          in
+          let first = ref None in
+          let last_left = if get_bool "dbg.compare_runs.first" then 0 else Array.length dirs - 2 in
+          for i = 0 to last_left do
+            let left = load dirs.(i) in
+            if i = 0 then first := Some (fst left);
+            for j = i + 1 to Array.length dirs - 1 do
+              if not (repeated_runs (Filename.basename dirs.(i)) (Filename.basename dirs.(j))) then
+                compare (dirs.(i), left) (dirs.(j), load dirs.(j))
+            done
+          done;
+          Option.get !first (* return the result of the first run for further options -- maybe better to exit early since compare_runs is its own mode. Only excluded verify below since it's on by default. *)
         ) else (
           let solver_data =
             match Inc.increment with
@@ -638,13 +659,6 @@ struct
           (solver, r)
         in
         let runs = (get_string "solver", (lh, gh)) :: List.map solve_with compare_solvers in
-        (* Repeated runs of one solver (name#label, e.g. the random orders td_worklist_random#1, #2, ...)
-           are not compared with each other, only with the other solvers. *)
-        let repeated_runs n1 n2 =
-          match String.split_on_char '#' n1, String.split_on_char '#' n2 with
-          | s1 :: _ :: _, s2 :: _ :: _ -> s1 = s2
-          | _ -> false
-        in
         let rec pairs = function
           | [] -> []
           | ((n1, _) as x) :: xs ->

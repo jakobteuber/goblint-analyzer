@@ -6,8 +6,9 @@
 # CIL-merged single file main.c. Kocal et al. ("Same Engine, Multiple Gears") used the non-trivial ones of them.
 # This script creates the gitignored directory concrat/ with one file <program>.c per program, whose first line is a
 # PARAM comment as in the regression tests:
-#   --conf ../conf/concrat.json: the configuration of the artifact of Kocal et al. (their gob_server_with_sv.json,
+#   --conf ../conf/multiple-gears.json: the configuration of the artifact of Kocal et al. (their gob_server_with_sv.json,
 #     zenodo.org/records/18186778, without "result": "json-messages", which only selects the output format),
+#     which is also the default for SV-COMP tasks (SVCOMP_CONF in scripts/solver_lib.sh),
 #   and for the five programs without a main function (libraries), --enable allfuns --enable exp.earlyglobs,
 #   as in Concrat's own Makefiles.
 # Then the scripts take the directory like a regression test group, or single files:
@@ -50,7 +51,7 @@ n=0
 for src in "$REPO"/bench/*/main.c; do
   name=$(basename "$(dirname "$src")")
   [[ $name == *-fixed ]] && continue
-  param="--conf ../conf/concrat.json"
+  param="--conf ../conf/multiple-gears.json"
   grep -q "int main(" "$src" || param+=" --enable allfuns --enable exp.earlyglobs"
   {
     echo "// PARAM: $param"
