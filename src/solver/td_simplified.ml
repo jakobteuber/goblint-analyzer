@@ -178,7 +178,8 @@ module Base : GenericEqSolver =
           solver ();
         )
       in
-      solver ();
+      (* Same section as in td_simplified_ref and td_worklist, parsed by scripts/solver_timing.sh *)
+      Timing.wrap "solve" solver ();
       (* After termination, only those variables are stable which are
        * - reachable from any of the queried variables vs, or
        * - effected by side-effects and have no constraints on their own (this should be the case for all of our analyses). *)
