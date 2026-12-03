@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Plot the results of scripts/parallel_timing.sh.
 
-Usage: ./scripts/plot_parallel_timing.py [RESULT_DIR] [--out DIR] [--format pdf,png]
+Usage: ./scripts/plot_parallel_timing.py [RESULT_DIR ...] [--out DIR] [--format pdf,png]
 
 RESULT_DIR is the $OUT of parallel_timing.sh (default: tests/suite_result/parallel_timing_concrat). Besides its
 timing.csv, the per-run logs in RESULT_DIR/logs are read for the solver statistics that timing.csv lacks
-(eval, iterate, the work-list statistics with order bits, postsolver time). The merged table is written as
-timing_extended.csv next to the plots, in RESULT_DIR/graphs (default):
+(eval, iterate, the work-list statistics with order bits, postsolver time).
+Several result directories are merged, e.g. a later run that adds configurations to an earlier one. A configuration
+that an earlier directory already has (e.g. the baseline, run again as an anchor) is kept apart as
+<config>#<directory name>, so that the later run can be checked against the earlier one; the baseline of the charts
+is that of the first directory.
+The merged table is written as timing_extended.csv next to the plots, in FIRST_RESULT_DIR/graphs (default):
   wall-time        median solve wall time per input and configuration, with the range over the rounds
   speedup          speedup of each configuration over the sequential baseline td_worklist_fifo@1
   scaling          speedup of each parallel solver with d domains over itself with 1 domain
@@ -34,32 +38,56 @@ ROOT = pr.ROOT
 BASELINE = "td_worklist_fifo@1"
 
 # Colors mark the solver family, marker fill the number of domains (hollow: 1 domain, filled: several), so that the
-# domain count does not depend on color. The baseline is neutral: it is the reference every chart is read against.
+# domain count does not depend on color. The baseline is neutral: it is the reference every chart is read against;
+# a rerun of it (from a later result directory) is a hollow neutral diamond.
+# Three families at most, the categorical slots 1-3, which are validated for all pairs (see plot_results.py).
 NEUTRAL = "#6f6e69"
+FAMILIES = [  # (solver name pattern, color), in plot order
+    (r"td_worklist_parallel_(?!lateinfl_)", pr.ROLE_COLORS[0]),  # blue: parallel work list, early infl
+    (r"td_worklist_parallel_lateinfl_", pr.ROLE_COLORS[2]),  # aqua: parallel work list, late infl
+    (r"td_parallel_base$", pr.ROLE_COLORS[1]),  # orange: Kocal et al.
+]
+
+
+def parse_config(config):
+    """solver@domains, optionally #label for a configuration that an earlier result directory already has."""
+    name, _, label = config.partition("#")
+    solver, d = name.split("@")
+    return solver, int(d), label
+
+
+def family(solver):
+    for i, (pattern, _) in enumerate(FAMILIES):
+        if re.match(pattern, solver):
+            return i
+    return -1
 
 
 def family_color(solver):
-    if solver == "td_parallel_base":
-        return pr.ROLE_COLORS[1]  # orange: Kocal et al.
-    if solver.startswith("td_worklist_parallel_"):
-        return pr.ROLE_COLORS[0]  # blue: the parallel work-list solver
-    return NEUTRAL
+    f = family(solver)
+    return FAMILIES[f][1] if f >= 0 else NEUTRAL
 
 
 def config_label(config):
-    solver, d = config.split("@")
+    solver, d, label = parse_config(config)
     name = {"td_parallel_base": "parallel_base (Kocal et al.)"}.get(solver)
     if name is None:
-        m = re.match(r"td_worklist_(parallel_)?(.*)", solver)
-        name = (f"worklist_parallel {m.group(2)}" if m.group(1) else f"worklist {m.group(2)} (sequential)") if m else solver
-    return f"{name} @{d}"
+        m = re.match(r"td_worklist_(parallel_)?(lateinfl_)?(.*)", solver)
+        if m and m.group(1):
+            name = f"worklist_parallel {m.group(3)}, {'late' if m.group(2) else 'early'} infl"
+        elif m:
+            name = f"worklist {m.group(3)} (sequential)"
+        else:
+            name = solver
+    return f"{name} @{d}" + (f" (rerun: {label})" if label else "")
 
 
 def marker_style(config, size=6):
-    solver, d = config.split("@")
+    solver, d, label = parse_config(config)
     color = family_color(solver)
-    marker = "D" if config == BASELINE else ("o" if solver.startswith("td_worklist") else "s")
-    filled = int(d) > 1 or config == BASELINE
+    is_base = f"{solver}@{d}" == BASELINE
+    marker = "D" if is_base else ("o" if solver.startswith("td_worklist") else "s")
+    filled = (d > 1 or is_base) and not label
     return dict(marker=marker, markersize=size, markeredgewidth=1.5, markeredgecolor=color,
                 markerfacecolor=color if filled else pr.SURFACE, color=color, linestyle="none")
 
@@ -94,7 +122,20 @@ def load(result):
     df = pd.read_csv(result / "timing.csv")
     extra = [parse_log(result / "logs" / f"{r.input}.{r.config}.{r.round}.log") for r in df.itertuples()]
     df = pd.concat([df, pd.DataFrame(extra, index=df.index)], axis=1)
+    df.insert(0, "result", result.name)
     return df
+
+
+def load_all(results):
+    """Merges the result directories; a configuration already in an earlier one gets #<directory name>."""
+    frames, seen = [], set()
+    for result in results:
+        df = load(result)
+        configs = set(df.config)
+        df["config"] = [c if c not in seen else f"{c}#{result.name}" for c in df.config]
+        seen |= configs
+        frames.append(df)
+    return pd.concat(frames, ignore_index=True)
 
 
 def input_order(ok):
@@ -107,8 +148,9 @@ def input_order(ok):
 def config_order(df):
     configs = list(dict.fromkeys(df.config))
     def key(c):
-        solver, d = c.split("@")
-        return (c != BASELINE, solver == "td_parallel_base", solver, int(d))
+        solver, d, label = parse_config(c)
+        f = family(solver)
+        return (f"{solver}@{d}" != BASELINE, len(FAMILIES) if f < 0 else f, solver, d, label)
     return sorted(configs, key=key)
 
 
@@ -147,16 +189,20 @@ def reference_line(ax, x=1.0):
     ax.axvline(x, color=pr.INK_MUTED, linewidth=1, linestyle="--", zorder=0.5)
 
 
-def footnote(fig, ax, result, df, extra=""):
-    machine = (result / "machine.txt").read_text() if (result / "machine.txt").exists() else ""
-    rounds = re.search(r"Complete rounds: (\d+)", machine)
-    cpus = re.search(r"^CPUS: (\S+)", machine, re.M)
+def footnote(fig, ax, results, df, extra=""):
+    """results: the result directories, in the order they were merged."""
+    sources, cpus = [], None
+    for result in results:
+        machine = (result / "machine.txt").read_text() if (result / "machine.txt").exists() else ""
+        rounds = re.search(r"Complete rounds: (\d+)", machine)
+        cpus = cpus or re.search(r"^CPUS: (\S+)", machine, re.M)
+        n = rounds.group(1) if rounds else None
+        sources.append(result.name + (f" ({n} complete round{'' if n == '1' else 's'})" if n else ""))
     runs = df.groupby(["input", "config"]).size()
     n_runs = f"{runs.min()}" if runs.min() == runs.max() else f"{runs.min()}–{runs.max()}"
-    text = (f"{df.input.nunique()} Concrat inputs from {result.name}; {n_runs} runs per input and "
-            f"configuration" + (f" ({rounds.group(1)} complete rounds)" if rounds else "") +
-            (f", pinned to CPUs {cpus.group(1)}, turbo off" if cpus else "") + ". Times are those of the solve phase."
-            + (f"\n{extra}" if extra else ""))
+    text = (f"{df.input.nunique()} Concrat inputs from {' + '.join(sources)}; {n_runs} runs per input and "
+            f"configuration" + (f", pinned to CPUs {cpus.group(1)}, turbo off" if cpus else "") +
+            ". Times are those of the solve phase." + (f"\n{extra}" if extra else ""))
     fig._footnote = (ax, text)
 
 
@@ -197,6 +243,7 @@ def speedup_table(ok, configs, against):
 
 
 def plot_speedup_rows(vals, inputs, configs, title, xlabel, name, result, ok, out, formats, extra=""):
+    configs = [c for c in configs if any((i, c) in vals for i in inputs)]  # e.g. no run with 1 domain
     rows = inputs + ["geometric mean"]
     for c in configs:
         vals[("geometric mean", c)] = geomean([vals[(i, c)] for i in inputs if (i, c) in vals])
@@ -230,8 +277,8 @@ def plot_speedup(df, ok, result, out, formats):
 
 def plot_scaling(df, ok, result, out, formats):
     inputs = input_order(ok)
-    configs = [c for c in config_order(df) if c != BASELINE and int(c.split("@")[1]) > 1]
-    vals = speedup_table(ok, configs, lambda c: c.split("@")[0] + "@1")
+    configs = [c for c in config_order(df) if parse_config(c)[1] > 1]
+    vals = speedup_table(ok, configs, lambda c: parse_config(c)[0] + "@1")
     plot_speedup_rows(vals, inputs, configs, "Scaling: speedup over the same solver with 1 domain",
                       "median wall time @1 / median wall time @d (right of 1: faster), log scale",
                       "scaling", result, ok, out, formats,
@@ -240,12 +287,12 @@ def plot_scaling(df, ok, result, out, formats):
 
 def plot_parallelism(df, ok, result, out, formats):
     inputs = input_order(ok)[::-1]
-    configs = [c for c in config_order(df) if int(c.split("@")[1]) > 1]
+    configs = [c for c in config_order(df) if parse_config(c)[1] > 1]
     ratio = (ok.cputime / ok.walltime).groupby([ok.input, ok.config])
     med, lo, hi = ratio.median(), ratio.min(), ratio.max()
     fig, ax = plt.subplots(figsize=(8, 0.45 * len(inputs) + 1.4))
     dot_rows(ax, inputs, configs, med.to_dict(), {k: (lo[k], hi[k]) for k in med.index})
-    d = max(int(c.split("@")[1]) for c in configs)
+    d = max(parse_config(c)[1] for c in configs)
     reference_line(ax, 1)
     reference_line(ax, d)
     ax.set_xlim(0.8, d + 0.2)
@@ -323,21 +370,22 @@ import matplotlib.ticker  # noqa: E402
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("result", nargs="?", type=Path, default=ROOT / "tests/suite_result/parallel_timing_concrat")
-    parser.add_argument("--out", type=Path, help="output directory (default: RESULT/graphs)")
+    parser.add_argument("results", nargs="*", type=Path, metavar="RESULT_DIR",
+                        default=[ROOT / "tests/suite_result/parallel_timing_concrat"])
+    parser.add_argument("--out", type=Path, help="output directory (default: FIRST_RESULT_DIR/graphs)")
     parser.add_argument("--format", default="pdf,png", help="comma-separated file formats (default: pdf,png)")
     args = parser.parse_args()
-    result = args.result.resolve()
-    out = (args.out or result / "graphs").resolve()
+    results = [r.resolve() for r in args.results]
+    out = (args.out or results[0] / "graphs").resolve()
     out.mkdir(parents=True, exist_ok=True)
     formats = args.format.split(",")
 
-    df = load(result)
+    df = load_all(results)
     df.to_csv(out / "timing_extended.csv", index=False)
     print(f"  {out / 'timing_extended.csv'}")
     ok = df[df.status == "ok"]
     for plot in (plot_wall_time, plot_speedup, plot_scaling, plot_parallelism, plot_rhs, plot_order_bits):
-        plot(df, ok, result, out, formats)
+        plot(df, ok, results, out, formats)
 
 
 if __name__ == "__main__":

@@ -31,11 +31,23 @@
   * Timing frames of two tasks on one domain, or pop frames on a domain that does not have
   * them.
   *
+  * When infl is added (see [query]), each heuristic has a solver for both schemes:
+  * - early ([td_worklist_parallel_<heuristic>]): before the state of the queried unknown is read, as in [td_parallel_base].
+  *   Changes of the unknown during its own iteration then destabilize the reader, which
+  *   costs about 30-50% more right-hand side evaluations on Concrat.
+  * - late ([td_worklist_parallel_lateinfl_<heuristic>]): after the queried unknown has been solved, as in [td_worklist], followed by a
+  *   check of its state, which repeats the query if the unknown was destabilized in
+  *   between and is not being iterated.
+  *
   * With one domain (or without domainslib, with the LIFO mock of the thread pool), tokens
   * run one after another, so the tasks run in the order of [td_worklist] with the same
   * heuristic. Remaining differences to [td_worklist]:
-  * - infl is added before a value is read (see [query]), not after, as required for
-  *   parallel solving.
+  * - With early infl, more right-hand sides are evaluated (see above).
+  * - infl is a hash table, which destabilization walks in hash order, while [td_worklist]
+  *   walks a set in the order of [S.Var.compare]. So roots that one destabilization adds
+  *   enter the work list in a different order. With late infl and the infl of
+  *   [destabilize] sorted by [S.Var.compare], the solver evaluates the same right-hand sides
+  *   and makes the same work-list choices as [td_worklist] (checked on Concrat).
   * - A chosen root that is being iterated in another task is skipped (as in
   *   [td_parallel_base]).
   *
@@ -61,8 +73,17 @@ open Saturn
 open Messages
 open Td_worklist
 
-(** @param WL The heuristic that decides in which order the tasks are started. *)
-module Base (WL: WorkListHeuristic) : DemandEqSolver =
+(** When infl is added, see [query] and the comment at the top. *)
+module type InflScheme = sig
+  val late_infl: bool
+end
+
+module Early: InflScheme = struct let late_infl = false end
+module Late: InflScheme = struct let late_infl = true end
+
+(** @param P Whether infl is added early or late.
+    @param WL The heuristic that decides in which order the tasks are started. *)
+module Base (P: InflScheme) (WL: WorkListHeuristic) : DemandEqSolver =
   functor (S: DemandEqConstrSys) ->
   functor (HM: Hashtbl.S with type key = S.v) ->
   struct
@@ -118,6 +139,7 @@ module Base (WL: WorkListHeuristic) : DemandEqSolver =
       rhs: int ref;     (** Right-hand side evaluations *)
       evals: int ref;   (** Calls to query *)
       iterates: int ref; (** Calls to iterate *)
+      late_retries: int ref; (** Queries repeated by the check of late infl *)
     }
 
     (** Why a root was added: as a start unknown, by a create node in the task of a root,
@@ -163,6 +185,8 @@ module Base (WL: WorkListHeuristic) : DemandEqSolver =
       let eval_calls = Atomic.make 0 in
       let iterate_calls = Atomic.make 0 in
       let rhs_evals = Atomic.make 0 in
+      let late_retries = Atomic.make 0 in
+      let late_infl = P.late_infl in
 
       (* Roots added since the last token started, see [add_task]. Lock-free. *)
       let inbox : added Saturn.Queue.t = Saturn.Queue.create () in
@@ -317,7 +341,8 @@ module Base (WL: WorkListHeuristic) : DemandEqSolver =
           else
             locked (fun () -> incr tasks_run);
           let task = {
-            root = y; promises = ref []; rhs = ref 0; evals = ref 0; iterates = ref 0
+            root = y; promises = ref []; rhs = ref 0; evals = ref 0; iterates = ref 0;
+            late_retries = ref 0
           } in
           iterate task None y y_atom;
           if Work.needs.need_cost then
@@ -325,6 +350,7 @@ module Base (WL: WorkListHeuristic) : DemandEqSolver =
           ignore (Atomic.fetch_and_add rhs_evals !(task.rhs));
           ignore (Atomic.fetch_and_add eval_calls !(task.evals));
           ignore (Atomic.fetch_and_add iterate_calls !(task.iterates));
+          ignore (Atomic.fetch_and_add late_retries !(task.late_retries));
           Threadpool.await_all pool !(task.promises)
         )
 
@@ -375,30 +401,57 @@ module Base (WL: WorkListHeuristic) : DemandEqSolver =
             if tracing then
               trace "query" "entering query for %a; stable %b; called %b"
                 S.Var.pretty_trace y y_state.stable y_state.called;
-            (* As in td_parallel_base (Kocal et al.), infl is added before the value of y
-               is read: if y changes after this point, x is destabilized, so x cannot
-               keep a value computed from an old value of y.
-               td_worklist adds it after y has been solved, which saves right-hand side
-               evaluations (x is not destabilized by the changes of y during its own
-               iteration). That is also sound in parallel if it is followed by a check:
-               add infl after solving y, then read the value of y again, and if it
-               differs from the value returned to x, mark x unstable (or return the new
-               value), as a change between the read and adding infl would not
-               destabilize x. *)
-            ignore @@ Htbl.try_add y_state.infl x ();
-            if y_state.called then (
-              cas y_atom y_state {y_state with wpoint = true};
-              y_state.value
-            )
-            else if y_state.stable then
-              (Atomic.get y_atom).value
-            else if is_global y then (
-              cas y_atom y_state {y_state with stable = true};
-              y_state.value
+            if late_infl then (
+              (* Late (td_worklist_parallel_lateinfl_<heuristic>), as in td_worklist: solve y
+                 first, then add x to infl of y, then read the state of y again.
+                 Changes of y during its own iteration happen before x is in infl, so they
+                 do not destabilize x. Every change of y after infl was added destabilizes x,
+                 so the value read afterwards may be returned if y is stable, or called
+                 (being iterated: its iteration destabilizes x if the value still changes).
+                 If y was destabilized in between and is not called, nobody would iterate it
+                 again for x, so the query is repeated, which iterates y. *)
+              if y_state.called then
+                cas y_atom y_state {y_state with wpoint = true}
+              else if y_state.stable then
+                ()
+              else if is_global y then
+                cas y_atom y_state {y_state with stable = true}
+              else (
+                cas y_atom y_state {y_state with stable = true; called = true};
+                iterate task (Some x) y y_atom
+              );
+              ignore @@ Htbl.try_add (Atomic.get y_atom).infl x ();
+              let s = Atomic.get y_atom in
+              if s.stable || s.called then
+                s.value
+              else (
+                if tracing then
+                  trace "query" "query again for destabilized %a" S.Var.pretty_trace y;
+                incr task.late_retries;
+                query x y
+              )
             ) else (
-              cas y_atom y_state {y_state with stable = true; called = true};
-              iterate task (Some x) y y_atom;
-              (Atomic.get y_atom).value
+              (* Early (td_worklist_parallel_<heuristic>), as in td_parallel_base
+                 (Kocal et al.): infl is added before the state of y is read, so every
+                 change of y after this point destabilizes x, and x cannot keep a value
+                 computed from an old value of y. But the changes of y during its own
+                 iteration (e.g. from bot to its first value) also destabilize x, which is
+                 then evaluated again. *)
+              ignore @@ Htbl.try_add y_state.infl x ();
+              if y_state.called then (
+                cas y_atom y_state {y_state with wpoint = true};
+                y_state.value
+              )
+              else if y_state.stable then
+                (Atomic.get y_atom).value
+              else if is_global y then (
+                cas y_atom y_state {y_state with stable = true};
+                y_state.value
+              ) else (
+                cas y_atom y_state {y_state with stable = true; called = true};
+                iterate task (Some x) y y_atom;
+                (Atomic.get y_atom).value
+              )
             )
           ) with CasFailException -> query x y
         in
@@ -554,7 +607,8 @@ module Base (WL: WorkListHeuristic) : DemandEqSolver =
         (if !tasks_chosen = 0 then 0.
          else float_of_int !waiting_sum /. float_of_int !tasks_chosen)
         !order_bits;
-      Logs.info "td_worklist_parallel: domains = %d" nr_domains;
+      Logs.info "td_worklist_parallel: domains = %d, infl = %s, late retries = %d"
+        nr_domains (if late_infl then "late" else "early") (Atomic.get late_retries);
 
       let data_ht = CM.to_hashtbl data in
       if GobConfig.get_bool "dbg.print_wpoints" then (
@@ -570,10 +624,13 @@ module Base (WL: WorkListHeuristic) : DemandEqSolver =
   end
 
 let () =
-  List.iter (fun (name, (module WL: WorkListHeuristic)) ->
-      Selector.add_solver ("td_worklist_parallel_" ^ name,
-        (module PostSolver.DemandEqIncrSolverFromDemandEqSolver (Base (WL))))
-    ) [
+  let register_solver (name, (module WL: WorkListHeuristic)) = 
+    Selector.add_solver ("td_worklist_parallel_" ^ name,
+        (module PostSolver.DemandEqIncrSolverFromDemandEqSolver (Base (Early) (WL))));
+      Selector.add_solver ("td_worklist_parallel_lateinfl_" ^ name,
+        (module PostSolver.DemandEqIncrSolverFromDemandEqSolver (Base (Late) (WL))))
+  in
+  List.iter register_solver [
     "lifo", (module Lifo);
     "fifo", (module Fifo);
     "random", (module Random);
