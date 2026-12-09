@@ -41,6 +41,11 @@
 #   DEADLINE    a time as understood by date -d, e.g. 08:00 (if it has already passed today, the next day's is meant):
 #               a round is only started if it can be expected to end before (judging by the previous round), and no
 #               run is started after it. Whole rounds keep the configurations comparable. The report is written anyway.
+#   PRIORITY    with DEADLINE: groups of configurations, in order of interest, e.g. "a@4,b@4 c@4" (a group's
+#               configurations are joined by commas). A round that cannot be expected to end before the deadline is
+#               then run partially instead of not at all: group by group, each on all inputs (its configurations in a
+#               random order per input), a group only if it can be expected to end before the deadline (judging by
+#               its process wall times in round 1); groups that do not fit are skipped. No round follows it.
 #   REPORT_ONLY=1  only print the report of the timing.csv in $OUT, e.g. after an interrupted run
 #   OUT         output directory (default: tests/suite_result/parallel_timing)
 #   GOBLINT     Goblint binary (default: ./goblint-ocaml5)
@@ -76,6 +81,7 @@ SELECT=${SELECT:-1}
 SELECT_FROM=${SELECT_FROM:-}
 SEED=${SEED:-1}
 DEADLINE=${DEADLINE:-}
+PRIORITY=${PRIORITY:-}
 REPORT_ONLY=${REPORT_ONLY:-}
 OUT=$(realpath -m "${OUT:-$ROOT/tests/suite_result/parallel_timing}")
 
@@ -128,6 +134,9 @@ for config in "${CONFIG_LIST[@]}"; do
   cpus_for "${config#*@}" > /dev/null || exit 1
 done
 BASE=${CONFIG_LIST[0]}
+for config in ${PRIORITY//,/ }; do
+  [[ " ${CONFIG_LIST[*]} " == *" $config "* ]] || { echo "PRIORITY: $config is not one of the configurations" >&2; exit 1; }
+done
 
 # Prints the report of $OUT/timing.csv and writes it to $OUT/report.txt.
 # Medians and quartiles are robust against single slow runs.
@@ -233,6 +242,7 @@ check_machine() {
     "$GOBLINT" --version 2>&1 | sed 's/^/  /'
     echo "git: $(git -C "$ROOT" describe --all --long --dirty 2> /dev/null)"
     echo "configs: ${CONFIG_LIST[*]}"
+    echo "PRIORITY: $PRIORITY"
     echo "RUNS=$RUNS TIMEOUT=$TIMEOUT SELECT=$SELECT SELECT_SOLVER=$SELECT_SOLVER SELECT_MIN=$SELECT_MIN SEED=$SEED gobopt=${gobopt:-}"
   } > "$OUT/machine.txt"
   version=$("$GOBLINT" --version 2>&1 | grep -oP 'OCaml version:\s*\K[0-9]+')
@@ -323,30 +333,76 @@ echo "Running ${#CONFIG_LIST[@]} configurations $RUNS times on ${#INPUTS[@]} inp
 past_deadline() {
   [ -n "$DEADLINE_EPOCH" ] && [ "$(date +%s)" -ge "$DEADLINE_EPOCH" ]
 }
+# Prints the arguments in a random order, the same for the same round and input ($test) and a different one otherwise.
+shuffle() {
+  local round=$1
+  shift
+  printf '%s\n' "$@" | awk -v seed="$SEED$round$(cksum <<< "$test" | cut -d' ' -f1)" \
+    'BEGIN { srand(seed % 2147483647) } { print rand() "\t" $0 }' | sort -n | cut -f2
+}
+# Runs configuration $1 in round $2 on $file (see task_params) and appends the result to the CSV.
+run_config() {
+  local config=$1 round=$2 solver domains
+  solver=${config%@*}
+  domains=${config#*@}
+  run_goblint "$solver" "$domains" "$OUT/logs/$test.$config.$round.log"
+  echo "$test,$config,$solver,$domains,$(cpus_for "$domains" | tr , ' '),$round,$status,$cputime,$walltime,$rhs,$process_wall,$max_rss" >> "$CSV"
+  echo "$(date +%H:%M) round $round/$RUNS  $test  $config  $status ${walltime:+${walltime}s} ${rhs:+rhs=$rhs}"
+}
+# Runs round $1 partially: the groups of $PRIORITY that can be expected to end before the deadline (see PRIORITY).
+partial_round() {
+  # (Not named group: task_params sets that.)
+  local round=$1 prio_group configs est done_groups=()
+  echo "Round $round cannot be expected to end before the deadline: running the groups of PRIORITY that fit"
+  for prio_group in $PRIORITY; do
+    configs=(${prio_group//,/ })
+    # Expected duration: the process wall times of the group's configurations in round 1 (timeouts and failed
+    # runs without a time count as $TIMEOUT).
+    est=$(awk -F, -v g=",$prio_group," -v t="$TIMEOUT" \
+      'NR > 1 && $6 == 1 && index(g, "," $2 ",") { s += ($11 == "" ? t : $11) } END { printf "%d", s + 0.5 }' "$CSV")
+    if [ "$est" -eq 0 ]; then
+      echo "Skipping $prio_group: no runs in round 1"
+      continue
+    fi
+    if [ $(($(date +%s) + est)) -gt "$DEADLINE_EPOCH" ]; then
+      echo "Skipping $prio_group: it took ${est}s in round 1, which would end after the deadline"
+      continue
+    fi
+    echo "$(date +%H:%M) round $round: group $prio_group (${est}s in round 1)"
+    for file in "${INPUTS[@]}"; do
+      task_params "$file"
+      for config in $(shuffle "$round" "${configs[@]}"); do
+        if past_deadline; then
+          echo "Deadline reached during group $prio_group: stopping, this group is incomplete"
+          echo "Partial round $round: complete groups: ${done_groups[*]:-none}" | tee -a "$OUT/machine.txt"
+          return
+        fi
+        run_config "$config" "$round"
+      done
+    done
+    done_groups+=("$prio_group")
+  done
+  echo "Partial round $round: complete groups: ${done_groups[*]:-none}" | tee -a "$OUT/machine.txt"
+}
 last_round=0
 rounds_done=0
 for round in $(seq 1 "$RUNS"); do
   # Only start a round that can be expected to end before the deadline, judging by the previous one.
   if [ -n "$DEADLINE_EPOCH" ] && [ "$round" -gt 1 ] && [ $(($(date +%s) + last_round)) -gt "$DEADLINE_EPOCH" ]; then
-    echo "Not starting round $round: the last round took ${last_round}s, which would end after the deadline"
+    echo "Not starting round $round as a whole: the last round took ${last_round}s, which would end after the deadline"
+    [ -n "$PRIORITY" ] && partial_round "$round"
     break
   fi
   round_start=$(date +%s)
   for file in "${INPUTS[@]}"; do
     task_params "$file"
     # A different random order of the configurations in each round and for each input.
-    order=($(printf '%s\n' "${CONFIG_LIST[@]}" | awk -v seed="$SEED$round$(cksum <<< "$test" | cut -d' ' -f1)" \
-      'BEGIN { srand(seed % 2147483647) } { print rand() "\t" $0 }' | sort -n | cut -f2))
-    for config in "${order[@]}"; do
+    for config in $(shuffle "$round" "${CONFIG_LIST[@]}"); do
       if past_deadline; then
         echo "Deadline reached during round $round: stopping, this round is incomplete"
         break 3
       fi
-      solver=${config%@*}
-      domains=${config#*@}
-      run_goblint "$solver" "$domains" "$OUT/logs/$test.$config.$round.log"
-      echo "$test,$config,$solver,$domains,$(cpus_for "$domains" | tr , ' '),$round,$status,$cputime,$walltime,$rhs,$process_wall,$max_rss" >> "$CSV"
-      echo "$(date +%H:%M) round $round/$RUNS  $test  $config  $status ${walltime:+${walltime}s} ${rhs:+rhs=$rhs}"
+      run_config "$config" "$round"
     done
   done
   last_round=$(($(date +%s) - round_start))
