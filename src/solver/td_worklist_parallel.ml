@@ -39,6 +39,19 @@
   *   check of its state, which repeats the query if the unknown was destabilized in
   *   between and is not being iterated.
   *
+  * Deferring ([td_worklist_parallel_[lateinfl_]defer_<heuristic>]): a chosen root whose
+  * last destabilizing task is still running (its root is [called] by it, see [called_by])
+  * is put aside until that task has finished its iteration, as that task would likely
+  * destabilize it again. The token chooses another root. The task then puts the deferred
+  * roots back under [work_lock] and adds a token for each, before it awaits its tokens,
+  * so no root is lost and termination is as above. With one domain, nothing is deferred.
+  *
+  * Contention statistics ("td_worklist_parallel contention: ..."): acquisitions of
+  * [work_lock] and how many had to wait, tokens that found no root, chosen roots skipped
+  * as stable or called, chosen roots whose destabilizing task was still running and how
+  * many were deferred, CAS that succeeded and failed, and iterate retries (right-hand
+  * sides evaluated again because a CAS at the end of iterate failed).
+  *
   * With one domain (or without domainslib, with the LIFO mock of the thread pool), tokens
   * run one after another, so the tasks run in the order of [td_worklist] with the same
   * heuristic. Remaining differences to [td_worklist]:
@@ -81,9 +94,19 @@ end
 module Early: InflScheme = struct let late_infl = false end
 module Late: InflScheme = struct let late_infl = true end
 
+(** Whether roots are deferred while their destabilizing task is running, see the comment
+    at the top. *)
+module type DeferScheme = sig
+  val defer: bool
+end
+
+module NoDefer: DeferScheme = struct let defer = false end
+module Defer: DeferScheme = struct let defer = true end
+
 (** @param P Whether infl is added early or late.
+    @param D Whether roots are deferred while their destabilizing task is running.
     @param WL The heuristic that decides in which order the tasks are started. *)
-module Base (P: InflScheme) (WL: WorkListHeuristic) : DemandEqSolver =
+module Base (P: InflScheme) (D: DeferScheme) (WL: WorkListHeuristic) : DemandEqSolver =
   functor (S: DemandEqConstrSys) ->
   functor (HM: Hashtbl.S with type key = S.v) ->
   struct
@@ -111,6 +134,7 @@ module Base (P: InflScheme) (WL: WorkListHeuristic) : DemandEqSolver =
         stable: bool;
         (** Unknown is stable, i.e. its value is known unless its dependencies change *)
         called: bool;    (** Unknown is currently being solved by any task *)
+        called_by: int;  (** The id of the task that solves it, if [called] *)
         top_level: bool; (** Unknown is the root of a solver task *)
         invalidations: int; (** How often the unknown has been destabilized *)
       }
@@ -118,6 +142,7 @@ module Base (P: InflScheme) (WL: WorkListHeuristic) : DemandEqSolver =
         value = S.Dom.bot ();
         infl = Htbl.create ~hashed_type:(module S.Var) ();
         called = false;
+        called_by = -1;
         stable = false;
         wpoint = false;
         top_level = false;
@@ -140,14 +165,16 @@ module Base (P: InflScheme) (WL: WorkListHeuristic) : DemandEqSolver =
       evals: int ref;   (** Calls to query *)
       iterates: int ref; (** Calls to iterate *)
       late_retries: int ref; (** Queries repeated by the check of late infl *)
+      id: int; (** Unique among the tasks of one solve *)
+      iterate_retries: int ref; (** rhs evaluated again after a failed CAS in iterate *)
     }
 
     (** Why a root was added: as a start unknown, by a create node in the task of a root,
-        or by a destabilization from the task of a root. *)
+        or by a destabilization from the task of a root (with the id of that task). *)
     type origin =
       | Start
       | Created_by of S.v
-      | Destabilized_by of S.v
+      | Destabilized_by of S.v * int
 
     (** A root that was added, waiting in the inbox until a token moves it to the work
         list. *)
@@ -186,6 +213,13 @@ module Base (P: InflScheme) (WL: WorkListHeuristic) : DemandEqSolver =
       let iterate_calls = Atomic.make 0 in
       let rhs_evals = Atomic.make 0 in
       let late_retries = Atomic.make 0 in
+      let iterate_retries = Atomic.make 0 in
+      let skipped_stable = Atomic.make 0 in
+      let skipped_called = Atomic.make 0 in
+      let next_task_id = Atomic.make 0 in
+      (* Not under [work_lock]: the lock is not taken between setting the root of a task
+         to called and iterating it, see [run_task]. *)
+      let tasks_run = Atomic.make 0 in
       let late_infl = P.late_infl in
 
       (* Roots added since the last token started, see [add_task]. Lock-free. *)
@@ -196,13 +230,28 @@ module Base (P: InflScheme) (WL: WorkListHeuristic) : DemandEqSolver =
          It is only taken at the start and the end of a task (see [token] and [run_task]),
          never inside a right-hand side (see the comment at the top). *)
       let work_lock = GobMutex.create () in
+      (* Contention statistics, see the comment at the top. *)
+      let lock_acquisitions = ref 0 in
+      let lock_contended = ref 0 in
+      let tokens_empty = ref 0 in
+      let chosen_destab_running = ref 0 in
+      let deferred_roots = ref 0 in
       let locked f =
-        GobMutex.lock work_lock;
+        if not (GobMutex.try_lock work_lock) then (
+          GobMutex.lock work_lock;
+          incr lock_contended
+        );
+        incr lock_acquisitions;
         Fun.protect ~finally:(fun () -> GobMutex.unlock work_lock) f
       in
+      (* The root of the last destabilization of a waiting root, and the id of the task
+         that destabilized it. *)
+      let destabilizer : (S.v * int) HM.t = HM.create 10 in
+      (* Deferred roots, by the id of the task they wait for, most recently deferred
+         first. *)
+      let deferred : (int, S.v list) Hashtbl.t = Hashtbl.create 10 in
       let depths : int HM.t = HM.create 10 in
       let costs : int HM.t = HM.create 10 in
-      let tasks_run = ref 0 in
       let last_runs : int HM.t = HM.create 10 in
       let destabs : int HM.t HM.t = HM.create 10 in
       let destabilizations r r' =
@@ -259,6 +308,18 @@ module Base (P: InflScheme) (WL: WorkListHeuristic) : DemandEqSolver =
 
       let is_global x = S.system x = None in
 
+      (** The data for the heuristic about root y. Only called while holding
+          [work_lock]. *)
+      let info y invalidations = {
+        invalidations;
+        depth =
+          if Work.needs.need_depth then HM.find_default depths y 0 else 0;
+        last_cost =
+          if Work.needs.need_cost then HM.find_default costs y 0 else 0;
+        last_run =
+          if Work.needs.need_last_run then HM.find_default last_runs y 0 else 0;
+      } in
+
       (** Move the roots from the inbox to the work list, in the order they were added.
           Only called while holding [work_lock]. The data that the heuristic gets about a
           root ([info]) is looked up now, except for [invalidations], which is that of
@@ -277,20 +338,31 @@ module Base (P: InflScheme) (WL: WorkListHeuristic) : DemandEqSolver =
            | Created_by p ->
              if Work.needs.need_depth then
                record_depth y (HM.find_default depths p 0 + 1)
-           | Destabilized_by r ->
+           | Destabilized_by (r, _) ->
              if Work.needs.need_destabilizations then record_destabilization r y);
-          let info = {
-            invalidations = added_invalidations;
-            depth =
-              if Work.needs.need_depth then HM.find_default depths y 0 else 0;
-            last_cost =
-              if Work.needs.need_cost then HM.find_default costs y 0 else 0;
-            last_run =
-              if Work.needs.need_last_run then HM.find_default last_runs y 0 else 0;
-          } in
+          (match origin with
+           | Destabilized_by (r, t) -> HM.replace destabilizer y (r, t)
+           | Start | Created_by _ -> HM.remove destabilizer y);
           track_add y;
-          Work.add work y info;
+          Work.add work y (info y added_invalidations);
           move_inbox ()
+      in
+
+      (** Put back the roots that were deferred until the task with id [t] has finished
+          its iteration (see the comment at the top), in the order they were deferred.
+          Only called while holding [work_lock]. Their [info] is looked up now, with the
+          [invalidations] of now. Returns how many roots were put back: the caller must
+          add as many tokens. *)
+      let put_back_deferred t =
+        match Hashtbl.find_option deferred t with
+        | None -> 0
+        | Some roots ->
+          Hashtbl.remove deferred t;
+          List.iter (fun y ->
+              HM.replace waiting y ();
+              Work.add work y (info y (Atomic.get (CM.find data y)).invalidations)
+            ) (List.rev roots);
+          List.length roots
       in
 
       (** Add a task for y: put y into the inbox and add a token to the thread pool.
@@ -304,13 +376,40 @@ module Base (P: InflScheme) (WL: WorkListHeuristic) : DemandEqSolver =
         Saturn.Queue.push inbox {added_root = y; origin; added_invalidations};
         promises := Threadpool.add_work pool token :: !promises
 
-      (** Run the task for the root the heuristic chooses, if any. *)
+      (** Run the task for the root the heuristic chooses, if any. In the defer variants,
+          the roots it chooses whose destabilizing task is still running are deferred, and
+          it chooses again. *)
       and token () =
         let chosen = locked (fun () ->
             move_inbox ();
-            let c = Work.choose work in
-            Option.may track_choose c;
-            c
+            let rec choose () =
+              match Work.choose work with
+              | None ->
+                incr tokens_empty;
+                None
+              | Some y ->
+                (* The task that destabilized y last, if it is still running *)
+                let running_destabilizer =
+                  match HM.find_option destabilizer y with
+                  | None -> None
+                  | Some (r, t) ->
+                    HM.remove destabilizer y;
+                    let r_state = Atomic.get (CM.find data r) in
+                    if r_state.called && r_state.called_by = t then Some t else None
+                in
+                match running_destabilizer with
+                | Some t when D.defer ->
+                  incr chosen_destab_running;
+                  incr deferred_roots;
+                  HM.remove waiting y;
+                  Hashtbl.replace deferred t (y :: Hashtbl.find_default deferred t []);
+                  choose ()
+                | _ ->
+                  if Option.is_some running_destabilizer then incr chosen_destab_running;
+                  track_choose y;
+                  Some y
+            in
+            choose ()
           )
         in
         Option.may run_task chosen
@@ -318,6 +417,7 @@ module Base (P: InflScheme) (WL: WorkListHeuristic) : DemandEqSolver =
       (** Execute the task for y, i.e. solve y as the root of a new top-down iteration,
           unless y is stable or another task is iterating it. *)
       and run_task y =
+        let id = Atomic.fetch_and_add next_task_id 1 in
         let y_atom = init y in
         let s = Atomic.get y_atom in
         if s.called || s.stable then (
@@ -326,31 +426,48 @@ module Base (P: InflScheme) (WL: WorkListHeuristic) : DemandEqSolver =
           if tracing then
             trace "thread_pool" "skipping task for %a (stable: %b, called: %b)"
               S.Var.pretty_trace y s.stable s.called;
+          Atomic.incr (if s.called then skipped_called else skipped_stable);
           if not s.top_level
           && not (Atomic.compare_and_set y_atom s {s with top_level = true}) then
             run_task y
         )
         else if not (Atomic.compare_and_set y_atom s
-                       {s with called = true; stable = true; top_level = true}) then
+                       {s with called = true; called_by = id; stable = true;
+                               top_level = true}) then
           run_task y (* y changed in between, decide again *)
         else (
           if tracing then
             trace "thread_pool" "starting task to iterate %a" S.Var.pretty_trace y;
-          if Work.needs.need_last_run then
-            locked (fun () -> incr tasks_run; HM.replace last_runs y !tasks_run)
-          else
-            locked (fun () -> incr tasks_run);
+          (* No lock here: y is called from now on, and a task that waits for the lock
+             may be suspended (until its domain has finished another task), during
+             which no task iterates y. *)
+          let run = Atomic.fetch_and_add tasks_run 1 + 1 in
           let task = {
             root = y; promises = ref []; rhs = ref 0; evals = ref 0; iterates = ref 0;
-            late_retries = ref 0
+            late_retries = ref 0; id; iterate_retries = ref 0
           } in
           iterate task None y y_atom;
-          if Work.needs.need_cost then
-            locked (fun () -> HM.replace costs y !(task.rhs));
+          (* y is no longer called by this task, so no more roots are deferred until it
+             has finished (see the comment at the top). *)
+          if D.defer || Work.needs.need_cost || Work.needs.need_last_run then (
+            let put_back = locked (fun () ->
+                (* [last_run] is recorded only now. The roots that this task added are
+                   moved to the work list after it anyway with one domain, so they get
+                   the same [info] as in td_worklist. *)
+                if Work.needs.need_last_run then HM.replace last_runs y run;
+                if Work.needs.need_cost then HM.replace costs y !(task.rhs);
+                if D.defer then put_back_deferred task.id else 0
+              )
+            in
+            for _ = 1 to put_back do
+              task.promises := Threadpool.add_work pool token :: !(task.promises)
+            done
+          );
           ignore (Atomic.fetch_and_add rhs_evals !(task.rhs));
           ignore (Atomic.fetch_and_add eval_calls !(task.evals));
           ignore (Atomic.fetch_and_add iterate_calls !(task.iterates));
           ignore (Atomic.fetch_and_add late_retries !(task.late_retries));
+          ignore (Atomic.fetch_and_add iterate_retries !(task.iterate_retries));
           Threadpool.await_all pool !(task.promises)
         )
 
@@ -379,7 +496,7 @@ module Base (P: InflScheme) (WL: WorkListHeuristic) : DemandEqSolver =
                 trace "destab" "stable remove %a (top_level:%b, called:%b)"
                   S.Var.pretty_trace y y_state.top_level y_state.called;
               if y_state.top_level then
-                add_task (Destabilized_by task.root) task.promises y;
+                add_task (Destabilized_by (task.root, task.id)) task.promises y;
               destabilize task inner_w
             )
           ) with CasFailException -> destab_single y
@@ -417,7 +534,8 @@ module Base (P: InflScheme) (WL: WorkListHeuristic) : DemandEqSolver =
               else if is_global y then
                 cas y_atom y_state {y_state with stable = true}
               else (
-                cas y_atom y_state {y_state with stable = true; called = true};
+                cas y_atom y_state
+                  {y_state with stable = true; called = true; called_by = task.id};
                 iterate task (Some x) y y_atom
               );
               ignore @@ Htbl.try_add (Atomic.get y_atom).infl x ();
@@ -448,7 +566,8 @@ module Base (P: InflScheme) (WL: WorkListHeuristic) : DemandEqSolver =
                 cas y_atom y_state {y_state with stable = true};
                 y_state.value
               ) else (
-                cas y_atom y_state {y_state with stable = true; called = true};
+                cas y_atom y_state
+                  {y_state with stable = true; called = true; called_by = task.id};
                 iterate task (Some x) y y_atom;
                 (Atomic.get y_atom).value
               )
@@ -518,7 +637,9 @@ module Base (P: InflScheme) (WL: WorkListHeuristic) : DemandEqSolver =
             Option.may (fun z -> ignore @@ Htbl.try_add x_state.infl z ()) orig;
             let x_state_new = {x_state with called = false; wpoint = false} in
             try cas x_atom x_state x_state_new
-            with CasFailException -> (iterate[@tailcall]) task orig x x_atom
+            with CasFailException ->
+              incr task.iterate_retries;
+              (iterate[@tailcall]) task orig x x_atom
           ) else (
             (* x destabilized itself during its rhs *)
             ignore @@ Atomic.compare_and_set x_atom x_state {x_state with stable = true};
@@ -552,7 +673,9 @@ module Base (P: InflScheme) (WL: WorkListHeuristic) : DemandEqSolver =
               )
             in
             finalize ()
-          ) with CasFailException -> (iterate[@tailcall]) task orig x x_atom
+          ) with CasFailException ->
+            incr task.iterate_retries;
+            (iterate[@tailcall]) task orig x x_atom
         )
       in
 
@@ -602,13 +725,22 @@ module Base (P: InflScheme) (WL: WorkListHeuristic) : DemandEqSolver =
       Logs.info
         "solver work list: added = %d, chosen = %d, run = %d, roots = %d, \
          max waiting = %d, decisions = %d, mean waiting = %.3f, order bits = %.1f"
-        !tasks_added !tasks_chosen !tasks_run (HM.length roots_seen) !max_waiting
+        !tasks_added !tasks_chosen (Atomic.get tasks_run) (HM.length roots_seen) !max_waiting
         !decisions
         (if !tasks_chosen = 0 then 0.
          else float_of_int !waiting_sum /. float_of_int !tasks_chosen)
         !order_bits;
       Logs.info "td_worklist_parallel: domains = %d, infl = %s, late retries = %d"
         nr_domains (if late_infl then "late" else "early") (Atomic.get late_retries);
+      Logs.info
+        "td_worklist_parallel contention: lock = %d, lock contended = %d, \
+         empty tokens = %d, skipped stable = %d, skipped called = %d, \
+         destab running = %d, deferred = %d, \
+         cas success = %d, cas fail = %d, iterate retries = %d"
+        !lock_acquisitions !lock_contended !tokens_empty
+        (Atomic.get skipped_stable) (Atomic.get skipped_called)
+        !chosen_destab_running !deferred_roots
+        (cas_success ()) (cas_fail ()) (Atomic.get iterate_retries);
 
       let data_ht = CM.to_hashtbl data in
       if GobConfig.get_bool "dbg.print_wpoints" then (
@@ -624,11 +756,15 @@ module Base (P: InflScheme) (WL: WorkListHeuristic) : DemandEqSolver =
   end
 
 let () =
-  let register_solver (name, (module WL: WorkListHeuristic)) = 
-    Selector.add_solver ("td_worklist_parallel_" ^ name,
-        (module PostSolver.DemandEqIncrSolverFromDemandEqSolver (Base (Early) (WL))));
-      Selector.add_solver ("td_worklist_parallel_lateinfl_" ^ name,
-        (module PostSolver.DemandEqIncrSolverFromDemandEqSolver (Base (Late) (WL))))
+  let register_solver (name, (module WL: WorkListHeuristic)) =
+    let add prefix (module P: InflScheme) (module D: DeferScheme) =
+      Selector.add_solver ("td_worklist_parallel_" ^ prefix ^ name,
+        (module PostSolver.DemandEqIncrSolverFromDemandEqSolver (Base (P) (D) (WL))))
+    in
+    add "" (module Early) (module NoDefer);
+    add "lateinfl_" (module Late) (module NoDefer);
+    add "defer_" (module Early) (module Defer);
+    add "lateinfl_defer_" (module Late) (module Defer)
   in
   List.iter register_solver [
     "lifo", (module Lifo);

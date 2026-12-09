@@ -154,9 +154,14 @@ def config_order(df):
     return sorted(configs, key=key)
 
 
-def legend(ax, configs, loc="lower right", **kw):
-    handles = [Line2D([], [], label=config_label(c), **marker_style(c)) for c in configs]
-    ax.legend(handles=handles, loc=loc, fontsize=8, handletextpad=0.3, **kw)
+def legend(ax, configs, loc="lower right", suffix=None, title=None, **kw):
+    """suffix: optional text per configuration, appended to its label (e.g. its geometric mean)."""
+    suffix = suffix or {}
+    handles = [Line2D([], [], label=config_label(c) + suffix.get(c, ""), **marker_style(c)) for c in configs]
+    leg = ax.legend(handles=handles, loc=loc, fontsize=8, handletextpad=0.3, title=title, title_fontsize=8,
+                    alignment="left", **kw)
+    if title:
+        leg.get_title().set_color(pr.INK_SECONDARY)
 
 
 def offsets(n, spread=0.6):
@@ -256,13 +261,11 @@ def plot_speedup_rows(vals, inputs, configs, title, xlabel, name, result, ok, ou
     pr.log2_ratio_axis(ax, "x")
     ax.set_xlabel(xlabel)
     ax.set_title(title)
-    # Label the geometric means directly: they are the summary numbers of the chart.
-    offs = dict(zip(configs, offsets(len(configs))))
-    for c in configs:
-        v = vals[("geometric mean", c)]
-        ax.annotate(f"{v:.2f}×", (v, offs[c]), xytext=(7, 0), textcoords="offset points",
-                    va="center", fontsize=7.5, color=pr.INK_SECONDARY)
-    legend(ax, configs, loc="upper left", bbox_to_anchor=(1.0, 1.0))
+    # The geometric means are the summary numbers of the chart. They are given in the legend: next to the dots of
+    # the bottom row, where the configurations are only a tenth of a row apart, the labels would overlap.
+    means = {c: f"  —  {vals[('geometric mean', c)]:.2f}×" for c in configs}
+    legend(ax, configs, loc="upper left", bbox_to_anchor=(1.0, 1.0), suffix=means,
+           title="configuration  —  geometric mean")
     footnote(fig, ax, result, ok, extra)
     pr.save(fig, out, name, formats)
 

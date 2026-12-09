@@ -7,3 +7,6 @@ type t
 val create: unit -> t
 val unlock: t -> unit
 val lock: t -> unit
+
+(** Take the mutex if it is free, without waiting. Returns whether it was taken. *)
+val try_lock: t -> bool

@@ -22,6 +22,8 @@ let unlock t =
   | Unlocked -> invalid_arg "mutex: already unlocked"
   | Locked awaiters -> List.iter ((|>) ()) awaiters
 
+let try_lock t = Atomic.compare_and_set t Unlocked (Locked [])
+
 let rec lock t =
   match Atomic.get t with
   | Unlocked ->
