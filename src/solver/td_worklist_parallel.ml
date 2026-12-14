@@ -32,7 +32,8 @@
   * them.
   *
   * When infl is added (see [query]), each heuristic has a solver for both schemes:
-  * - early ([td_worklist_parallel_<heuristic>]): before the state of the queried unknown is read, as in [td_parallel_base].
+  * - early ([td_worklist_parallel_<heuristic>]): before the state of the queried unknown is read, as in [td_parallel_base]
+  *   (which reads the state once before adding infl, though; see [query]).
   *   Changes of the unknown during its own iteration then destabilize the reader, which
   *   costs about 30-50% more right-hand side evaluations on Concrat.
   * - late ([td_worklist_parallel_lateinfl_<heuristic>]): after the queried unknown has been solved, as in [td_worklist], followed by a
@@ -554,8 +555,14 @@ module Base (P: InflScheme) (D: DeferScheme) (WL: WorkListHeuristic) : DemandEqS
                  change of y after this point destabilizes x, and x cannot keep a value
                  computed from an old value of y. But the changes of y during its own
                  iteration (e.g. from bot to its first value) also destabilize x, which is
-                 then evaluated again. *)
+                 then evaluated again.
+                 The state is read again after adding infl (infl is the same table in every
+                 state of y): with the state read before, y could be destabilized in between
+                 and its infl drained without x, and x would take the stable branch and
+                 return the value of an unstable y that nobody solves (td_parallel_base
+                 reads it before). *)
               ignore @@ Htbl.try_add y_state.infl x ();
+              let y_state = Atomic.get y_atom in
               if y_state.called then (
                 cas y_atom y_state {y_state with wpoint = true};
                 y_state.value
