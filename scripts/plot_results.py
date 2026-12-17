@@ -11,7 +11,8 @@ Without CSV arguments, all results under tests/suite_result are plotted:
                                    Repeated runs of a solver appear as its best and worst run per test (e.g. td_worklist_random#best),
                                    the number of runs is taken from work_runs.csv next to work.csv.
   */timing.csv                     time: wall time of solve per input, solver and run; the random orders (one per seed) side by side
-The plots are written to tests/suite_result/plots (default) as <result directory>_<plot>.<format>:
+The plots are written to tests/suite_result/plots/<result directory>/ (default: --out plots) as
+<result directory>_<plot>.<format>:
   <dir>_work-ratio-cdf     distribution of the per-test work relative to the baseline
   <dir>_work-per-test      work of each solver against the baseline, one dot per test
   <dir>_work-per-test_vs-<solver>  the same with another solver as the baseline, for each solver
@@ -237,6 +238,13 @@ def place_footnote(fig):
     fig.text(left, bottom / fig.bbox.height - 0.01, text, color=INK_MUTED, fontsize=8, ha="left", va="top")
 
 
+def out_dir(out, name):
+    """The subdirectory of out for the plots of one result directory."""
+    path = out / name
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def save(fig, out, name, formats):
     fig.canvas.draw()
     place_footnote(fig)
@@ -267,6 +275,7 @@ def log2_ratio_axis(ax, axis="x"):
 
 def plot_work(csv, out, formats):
     name = csv.parent.name
+    out = out_dir(out, name)
     df = pd.read_csv(csv)
     metric = "rhs" if "rhs" in df.columns and df["rhs"].notna().any() else "eval+iterate"
     metric_label = "right-hand side evaluations" if metric == "rhs" else "eval + iterate calls"
@@ -378,7 +387,7 @@ def panel_grid(n, ncols, width, height):
     return fig, visible, bottom
 
 
-def plot_ratio_cdf(ratios, grid, band, base_label, metric_label, label, note, out, filename, formats):
+def plot_ratio_cdf(ratios, grid, band, base_label, metric_label, label, note, out, filename, formats, heading=None):
     """One panel per heuristic (see PANELS): the distribution of its per-test ratios to the baseline, in both directions,
     in front of the band of the random orders. ratios: per solver, the ratio per test."""
     # Each panel is 4.6 inches wide plus its legend to the right (about 2.6 inches for the longest label).
@@ -415,8 +424,8 @@ def plot_ratio_cdf(ratios, grid, band, base_label, metric_label, label, note, ou
     for ax in axes:
         ax.set_xlabel(f"{metric_label} relative to {base_label}\nper test (log scale)")
         ax.set_ylabel("fraction of tests")
-    fig.suptitle(f"Work of the work-list heuristics relative to {base_label}", x=0.01, ha="left", fontweight="bold", color=INK,
-                 fontsize=11)
+    fig.suptitle(heading or f"Work of the work-list heuristics relative to {base_label}", x=0.01, ha="left", fontweight="bold",
+                 color=INK, fontsize=11)
     fig.tight_layout()
     footnote(min(bottom, key=lambda a: a.get_position().x0), "In parentheses: geometric mean of the ratio. " + note)
     save(fig, out, filename, formats)
@@ -521,6 +530,7 @@ def plot_work_per_test(ok, base, others, label, metric_label, runs, n_tests, csv
 
 def plot_compare(csv, out, formats):
     name = csv.parent.name
+    out = out_dir(out, name)
     df = pd.read_csv(csv)
     ok = df[df["status"] == "ok"].copy()
     l = ok["globals_left"] + ok["locals_left"] + ok["ctx_left"]
@@ -637,6 +647,7 @@ def plot_compare(csv, out, formats):
 
 def plot_timing(csv, out, formats):
     name = csv.parent.name
+    out = out_dir(out, name)
     df = pd.read_csv(csv)
     ok = df[df["status"] == "ok"]
     inputs = list(dict.fromkeys(df["input"]))
@@ -691,7 +702,7 @@ def main():
     parser.add_argument("--work", nargs="*", type=Path, default=None, help="work.csv files of solver_work.sh")
     parser.add_argument("--compare", nargs="*", type=Path, default=None, help="compare.csv files of compare_solvers.sh")
     parser.add_argument("--timing", nargs="*", type=Path, default=None, help="timing.csv files of solver_timing.sh")
-    parser.add_argument("--out", type=Path, default=RESULTS / "plots", help="output directory (default: tests/suite_result/plots)")
+    parser.add_argument("--out", type=Path, default=RESULTS / "plots", help="output directory, one subdirectory per result directory (default: tests/suite_result/plots)")
     parser.add_argument("--format", default="svg", help="comma-separated file formats, e.g. svg,pdf,png (default: svg)")
     args = parser.parse_args()
 

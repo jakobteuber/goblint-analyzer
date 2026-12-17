@@ -10,7 +10,7 @@ Several result directories are merged, e.g. a later run that adds configurations
 that an earlier directory already has (e.g. the baseline, run again as an anchor) is kept apart as
 <config>#<directory name>, so that the later run can be checked against the earlier one; the baseline of the charts
 is that of the first directory.
-The merged table is written as timing_extended.csv next to the plots, in FIRST_RESULT_DIR/graphs (default):
+The merged table is written as timing_extended.csv next to the plots, in tests/suite_result/plots/<FIRST_RESULT_DIR name> (default):
   wall-time        median solve wall time per input and configuration, with the range over the rounds
   speedup          speedup of each configuration over the sequential baseline td_worklist_fifo@1
   scaling          speedup of each parallel solver with d domains over itself with 1 domain
@@ -375,11 +375,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("results", nargs="*", type=Path, metavar="RESULT_DIR",
                         default=[ROOT / "tests/suite_result/parallel_timing_concrat"])
-    parser.add_argument("--out", type=Path, help="output directory (default: FIRST_RESULT_DIR/graphs)")
+    parser.add_argument("--out", type=Path, help="output directory (default: tests/suite_result/plots/<FIRST_RESULT_DIR name>)")
     parser.add_argument("--format", default="pdf,png", help="comma-separated file formats (default: pdf,png)")
     args = parser.parse_args()
     results = [r.resolve() for r in args.results]
-    out = (args.out or results[0] / "graphs").resolve()
+    out = (args.out or pr.RESULTS / "plots" / results[0].resolve().name).resolve()
     out.mkdir(parents=True, exist_ok=True)
     formats = args.format.split(",")
 
